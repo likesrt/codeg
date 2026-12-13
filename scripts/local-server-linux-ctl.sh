@@ -14,6 +14,8 @@ set -euo pipefail
 REPO="likesrt/codeg"
 SERVICE_NAME="codeg-server"
 ENV_FILE="/opt/codeg/.env"
+VERSION_FILE="/opt/codeg/.version"
+BIN="/usr/local/bin/codeg-server"
 INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/$REPO/main/scripts/local-server-linux-install.sh"
 RAW_BASE="https://raw.githubusercontent.com/$REPO/main/scripts"
 # GitHub 反向代理列表（按优先级排列，全部失败则报错）
@@ -61,13 +63,36 @@ log_error() {
   exit 1
 }
 
-# 打印菜单标题
+# 读取二进制的实际版本号
+# 参数：无
+# 返回：echo 输出版本号，未安装时输出「未安装」
+binary_version() {
+  if [ -x "$BIN" ]; then
+    "$BIN" --version 2>/dev/null | head -1 || echo "未知"
+  else
+    echo "未安装"
+  fi
+}
+
+# 读取 /opt/codeg/.version 记录的版本（安装脚本写入，可能与实际二进制不一致）
+# 参数：无
+# 返回：echo 输出版本记录，文件不存在时输出「无」
+recorded_version() {
+  if [ -f "$VERSION_FILE" ]; then
+    cat "$VERSION_FILE"
+  else
+    echo "无"
+  fi
+}
+
+# 打印菜单标题（带当前二进制版本，避免误判版本）
 # 参数：无
 # 返回：无
 print_banner() {
   echo ""
   echo "  Codeg Server 管理"
   echo "  ─────────────────────────"
+  echo "  版本：$(binary_version)"
 }
 
 # 打印菜单选项
@@ -83,6 +108,7 @@ print_menu() {
   echo "  7) 初始化工具链"
   echo "  8) 设置开机自启"
   echo "  9) 关闭开机自启"
+  echo "  v) 版本信息"
   echo "  0) 更新到最新版"
   echo "  s) 更新管理脚本"
   echo "  q) 退出"
@@ -117,38 +143,60 @@ do_restart() {
 # 参数：无
 # 返回：无
 do_status() {
-  systemctl status "$SERVICE_NAME" || true
+  # --no-pager：避免在菜单里被 less 接管，退出后才能回到菜单
+  systemctl status "$SERVICE_NAME" --no-pager || true
 }
 
-# 实时查看 codeg-server 日志
-# 参数：无
+# 查看 codeg-server 日志
+# 参数：$1 - 可选，显示最近 N 行（不带 -f）；省略则实时跟随
 # 返回：无
 do_logs() {
-  journalctl -u "$SERVICE_NAME" -f
+  local lines="${1:-}"
+  if [ -n "$lines" ]; then
+    journalctl -u "$SERVICE_NAME" -n "$lines" --no-pager
+  else
+    journalctl -u "$SERVICE_NAME" -f
+  fi
 }
 
 # 查看 /opt/codeg/.env 配置文件
 # 参数：无
-# 返回：无
+# 返回：0 成功；1 文件不存在（不退出菜单）
 do_config() {
   if [ -f "$ENV_FILE" ]; then
     cat "$ENV_FILE"
-  else
-    echo "配置文件 $ENV_FILE 不存在"
-    exit 1
+    return 0
   fi
+  echo "配置文件 $ENV_FILE 不存在"
+  return 1
 }
 
-# 调用工具链安装脚本
-# 参数：无
-# 返回：无
+# 调用工具链安装脚本，多余参数透传（例如 codeg init --all --mirror cn）
+# 参数：$@ - 透传给 codeg-init-tools 的参数
+# 返回：0 成功；1 脚本不存在（不退出菜单）
 do_init() {
   if [ -x /usr/local/bin/codeg-init-tools ]; then
-    /usr/local/bin/codeg-init-tools
-  else
-    echo "工具链安装脚本不存在：/usr/local/bin/codeg-init-tools"
-    exit 1
+    /usr/local/bin/codeg-init-tools "$@"
+    return 0
   fi
+  echo "工具链安装脚本不存在：/usr/local/bin/codeg-init-tools"
+  return 1
+}
+
+# 显示版本信息：二进制实际版本、.version 记录、服务状态
+# 参数：无
+# 返回：无
+do_version() {
+  local actual record
+  actual=$(binary_version)
+  record=$(recorded_version)
+  echo "  二进制版本：$actual"
+  echo "  记录版本：  $record"
+  if [ "$actual" != "$record" ] && [ "$actual" != "未安装" ] && [ "v$actual" != "$record" ]; then
+    echo "  ⚠ 两者不一致，说明二进制被手工替换过；执行 codeg update 可重新对齐"
+  fi
+  echo "  服务状态：  $(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo unknown)"
+  echo "  二进制路径：$BIN"
 }
 
 # 设置 codeg-server 开机自启
@@ -521,9 +569,9 @@ export_proxy_for_child() {
 
 # ===== 更新操作 =====
 
-# 更新 codeg-server 到最新版（选择代理 -> 下载安装脚本 -> 透传代理选择 -> 执行）
-# 参数：无
-# 返回：无
+# 更新 codeg-server（选择代理 -> 下载安装脚本 -> 透传代理选择与参数 -> 执行）
+# 参数：$@ - 透传给安装脚本的参数（--force / --version vX.Y.Z）
+# 返回：0 成功；1 下载失败（不退出菜单）
 do_update() {
   echo "正在更新 codeg-server ..."
   select_proxy
@@ -531,10 +579,11 @@ do_update() {
   tmp=$(mktemp)
   if ! download_with_fallback "$INSTALL_SCRIPT_URL" "$tmp"; then
     rm -f "$tmp"
-    log_error "所有代理均下载失败：$INSTALL_SCRIPT_URL"
+    echo "下载安装脚本失败：$INSTALL_SCRIPT_URL" >&2
+    return 1
   fi
   export_proxy_for_child
-  bash "$tmp"
+  bash "$tmp" "$@"
   rm -f "$tmp"
 }
 
@@ -565,7 +614,7 @@ do_update_scripts() {
 
 # 执行菜单选择对应的操作
 # 参数：$1 - 菜单选项
-# 返回：无
+# 返回：无。操作失败不再退出程序，菜单继续可用
 handle_choice() {
   local choice="$1"
   case "$choice" in
@@ -578,24 +627,26 @@ handle_choice() {
     7) do_init ;;
     8) do_enable ;;
     9) do_disable ;;
+    v|V) do_version ;;
     0) do_update ;;
     s|S) do_update_scripts ;;
     q|Q) echo "再见"; exit 0 ;;
     *) echo "无效选项：$choice" ;;
   esac
+  return 0
 }
 
 # 显示交互式菜单并循环处理用户输入
 # 参数：无
-# 返回：无
+# 返回：无。输入流结束（Ctrl-D）时退出，避免死循环
 interactive_menu() {
   while true; do
     print_banner
     print_menu
-    read -r -p "  请选择: " choice
+    read -r -p "  请选择: " choice || { echo ""; exit 0; }
     handle_choice "$choice"
     echo ""
-    read -r -p "  按回车继续..." _
+    read -r -p "  按回车继续..." _ || exit 0
   done
 }
 
@@ -604,20 +655,23 @@ interactive_menu() {
 # 返回：无
 print_help() {
   cat << 'EOF'
-用法：codeg [子命令]
+用法：codeg [子命令] [参数]
 
 子命令：
   start     启动服务
   stop      停止服务
   restart   重启服务
   status    查看状态
-  logs      实时日志
+  logs [N]  查看日志；带 N 只看最近 N 行，不带则实时跟随
   config    查看配置
-  init      初始化工具链
+  version   版本信息（二进制 / 记录文件 / 服务状态）
+  init [参数]  初始化工具链，参数透传给 codeg-init-tools
+              例如：codeg init --all --mirror cn
   enable    设置开机自启
   disable   关闭开机自启
-  update          更新到最新版（全部，会询问代理方式）
-  update-scripts  仅更新管理脚本（会询问代理方式）
+  update [--force] [--version vX.Y.Z]
+            更新到最新版；--version 可指定版本（回滚用），--force 强制重装
+  update-scripts  仅更新管理脚本
 
 不带子命令时进入交互式菜单。
 
@@ -643,18 +697,20 @@ main() {
     interactive_menu
     return
   fi
+  shift || true
 
   case "$subcmd" in
     start) do_start ;;
     stop) do_stop ;;
     restart) do_restart ;;
     status) do_status ;;
-    logs) do_logs ;;
+    logs) do_logs "${1:-}" ;;
     config) do_config ;;
-    init) do_init ;;
+    version) do_version ;;
+    init) do_init "$@" ;;
     enable) do_enable ;;
     disable) do_disable ;;
-    update) do_update ;;
+    update) do_update "$@" ;;
     update-scripts) do_update_scripts ;;
     -h|--help|help) print_help ;;
     *)

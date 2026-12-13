@@ -3,10 +3,11 @@ set -euo pipefail
 
 # ============================================================
 # Codeg Server Linux 一键安装/更新脚本
-# 功能：从上游 xintaofei/codeg 仓库的 GitHub Releases 下载 codeg-server 二进制和 web 资源，
-#       配置 systemd 服务；管理脚本（codeg / codeg-init-tools）仍从本仓库（likesrt/codeg）下载
+# 功能：从上游 spacering-net/codeg（原 xintaofei/codeg）仓库的 GitHub Releases
+#       下载 codeg-server 二进制和 web 资源，配置 systemd 服务；
+#       管理脚本（codeg / codeg-init-tools）仍从本仓库（likesrt/codeg）下载
 # 用法：curl -fsSL https://raw.githubusercontent.com/likesrt/codeg/main/scripts/local-server-linux-install.sh | bash
-#       或：bash local-server-linux-install.sh [--force]
+#       或：bash local-server-linux-install.sh [--force] [--version vX.Y.Z]
 # 国内服务器如果无法下载本脚本，可使用代理（按优先级：ghdk.ansss.de > ghproxy.net > github.dpik.top > gh-proxy.com > cdn.gh-proxy.com）：
 #       curl -fsSL https://ghproxy.net/https://raw.githubusercontent.com/likesrt/codeg/main/scripts/local-server-linux-install.sh | bash
 # 代理方式可通过环境变量免交互指定：
@@ -20,7 +21,8 @@ set -euo pipefail
 # 管理脚本仓库（codeg / codeg-init-tools 从这里下载）
 REPO="likesrt/codeg"
 # 二进制仓库（codeg-server / codeg-mcp / web 从这里下载）
-BIN_REPO="xintaofei/codeg"
+# 上游仓库已由 xintaofei/codeg 更名为 spacering-net/codeg，旧地址会 301 跳转，直接写新地址
+BIN_REPO="spacering-net/codeg"
 # 版本检测使用上游仓库的 latest release
 GITHUB_API="https://api.github.com/repos/$BIN_REPO/releases/latest"
 BIN_BASE="https://github.com/$BIN_REPO"
@@ -43,9 +45,10 @@ SERVICE_FILE="/etc/systemd/system/codeg-server.service"
 
 # 代理相关变量（select_proxy 会设置）
 # CODEG_PROXY_MODE: direct（直连）/ gh（GH 反向代理前缀）/ forward（HTTP/SOCKS 转发代理）
+# 留空表示未指定，select_proxy 会进入交互式菜单；用户显式 export 后则免交互
 # PROXY_PREFIX: gh 模式下归一化后的代理前缀（保证末尾带 /）
 # FORWARD_PROXY: forward 模式下的转发代理 URL
-CODEG_PROXY_MODE="direct"
+CODEG_PROXY_MODE=""
 PROXY_PREFIX=""
 FORWARD_PROXY=""
 
@@ -164,41 +167,6 @@ check_url() {
   args="$(curl_proxy_args)"
   curl $args -fsSL --connect-timeout 5 --max-time 10 "$1" >/dev/null 2>&1 || \
     curl $args --http1.1 -fsSL --connect-timeout 5 --max-time 10 "$1" >/dev/null 2>&1
-}
-
-# 将已被 GH 代理包装的 URL 还原为 canonical GitHub URL
-# 参数：$1 - 原始或已包装的 URL
-# 返回：echo 输出 canonical URL
-canonicalize_github_url() {
-  local url="$1"
-  local proxy rest
-  for proxy in "${GH_PROXIES[@]}"; do
-    case "$url" in
-      "$proxy"*)
-        rest="${url#"$proxy"}"
-        case "$rest" in
-          https://raw.githubusercontent.com/*|http://raw.githubusercontent.com/*|https://api.github.com/*|http://api.github.com/*|https://github.com/*|http://github.com/*)
-            url="$rest" ;;
-          raw.githubusercontent.com/*|api.github.com/*|github.com/*)
-            url="https://$rest" ;;
-          *)
-            url="$rest" ;;
-        esac
-        break
-        ;;
-    esac
-  done
-  echo "$url"
-}
-
-# 根据代理前缀构造目标 URL；目标已经带反向代理前缀时原样返回
-# 参数：$1 - 代理前缀，$2 - GitHub URL
-# 返回：echo 输出最终 URL
-build_proxy_url() {
-  local proxy="$1"
-  local url
-  url="$(canonicalize_github_url "$(normalize_download_url "$2")")"
-  echo "${proxy}${url}"
 }
 
 # 规范化已经带 GH 反向代理前缀的 URL，避免重复拼接代理地址
@@ -462,10 +430,13 @@ read_forward_proxy() {
 # 检测并安装缺失的系统依赖
 # 参数：无
 # 返回：无。副作用：通过 apt 安装缺失的系统包，fd 创建软链接
+# 说明：逐包安装而非一次性安装，源里缺某个包（如旧版 Debian 没有 gh）时
+#       只跳过该包，不会因 set -e 中断整个安装流程
 install_system_deps() {
   log_info "检查系统依赖 ..."
 
   local missing=()
+  local pkg
   for pkg in "${SYSTEM_DEPS[@]}"; do
     if ! dpkg -s "$pkg" >/dev/null 2>&1; then
       missing+=("$pkg")
@@ -474,8 +445,14 @@ install_system_deps() {
 
   if [ ${#missing[@]} -gt 0 ]; then
     log_info "安装缺失的系统包：${missing[*]}"
-    apt-get update -qq
-    apt-get install -y --no-install-recommends "${missing[@]}"
+    apt-get update -qq || log_warn "apt-get update 失败，继续尝试安装"
+    local failed=()
+    for pkg in "${missing[@]}"; do
+      apt-get install -y --no-install-recommends "$pkg" >/dev/null 2>&1 || failed+=("$pkg")
+    done
+    if [ ${#failed[@]} -gt 0 ]; then
+      log_warn "以下系统包安装失败，已跳过：${failed[*]}"
+    fi
   else
     log_info "系统依赖已齐全"
   fi
@@ -500,7 +477,16 @@ get_local_version() {
   fi
 }
 
-# 查询上游（xintaofei/codeg）最新 release tag
+# 读取已安装二进制的实际版本号（不带 v 前缀），未安装时输出空字符串
+# 参数：无
+# 返回：echo 输出版本号，例如 0.54.0
+get_binary_version() {
+  if [ -x "$INSTALL_DIR/codeg-server" ]; then
+    "$INSTALL_DIR/codeg-server" --version 2>/dev/null | head -1 || true
+  fi
+}
+
+# 查询上游（spacering-net/codeg）最新 release tag
 # 参数：无
 # 返回：echo 输出最新 tag（vX.Y.Z）
 get_remote_version() {
@@ -521,7 +507,7 @@ get_remote_version() {
 _CLEANUP_TMP=""
 
 # 下载指定 release 的合并 tarball 并安装二进制和 web 资源
-# 上游 xintaofei/codeg 的 codeg-server-linux-{x64,arm64}.tar.gz 同时包含 codeg-server、codeg-mcp 和 web
+# 上游 spacering-net/codeg 的 codeg-server-linux-{x64,arm64}.tar.gz 同时包含 codeg-server、codeg-mcp 和 web
 # 参数：$1 - release tag，$2 - 架构（amd64/arm64）
 # 返回：无。副作用：覆盖安装 codeg-server/codeg-mcp 二进制，解压 web 资源
 download_and_install() {
@@ -566,6 +552,12 @@ download_and_install() {
   if systemctl is-active --quiet codeg-server 2>/dev/null; then
     log_info "停止运行中的 codeg-server ..."
     systemctl stop codeg-server || true
+  fi
+
+  # 覆盖前留一份旧二进制，升级后起不来时可以手工回滚
+  if [ -x "$INSTALL_DIR/codeg-server" ]; then
+    cp -a "$INSTALL_DIR/codeg-server" "$INSTALL_DIR/codeg-server.prev"
+    cp -a "$INSTALL_DIR/codeg-mcp" "$INSTALL_DIR/codeg-mcp.prev" 2>/dev/null || true
   fi
 
   cp "$extract_dir/codeg-server" "$INSTALL_DIR/codeg-server"
@@ -624,11 +616,14 @@ EOF
   echo "$token"
 }
 
-# 创建 systemd unit 文件
+# 创建或同步 systemd unit 文件
 # 参数：无
-# 返回：无。副作用：写入 SERVICE_FILE 并执行 daemon-reload
+# 返回：无。副作用：内容有变化时写入 SERVICE_FILE 并 daemon-reload
+# 说明：幂等写入。升级时也会调用，保证老机器能拿到新增的 MemoryMax/OOMPolicy 等限制
 create_systemd_unit() {
-  cat > "$SERVICE_FILE" << 'EOF'
+  local tmp
+  tmp=$(mktemp)
+  cat > "$tmp" << 'EOF'
 [Unit]
 Description=Codeg Server
 After=network.target
@@ -654,8 +649,15 @@ OOMPolicy=continue
 WantedBy=multi-user.target
 EOF
 
+  if [ -f "$SERVICE_FILE" ] && cmp -s "$tmp" "$SERVICE_FILE"; then
+    rm -f "$tmp"
+    log_info "systemd unit 已是最新，跳过"
+    return 0
+  fi
+
+  mv -f "$tmp" "$SERVICE_FILE"
   systemctl daemon-reload
-  log_info "systemd unit 已创建"
+  log_info "systemd unit 已更新"
 }
 
 # 下载并安装管理脚本（codeg 和 codeg-init-tools）
@@ -712,7 +714,7 @@ first_time_setup() {
   systemctl start codeg-server
 
   # 记录版本
-  echo "$tag" > "$VERSION_FILE"
+  record_version "$tag"
 
   # 打印完成提示
   echo ""
@@ -733,7 +735,7 @@ first_time_setup() {
   echo ""
 }
 
-# 执行更新流程：更新管理脚本、重启服务、更新版本记录
+# 执行更新流程：同步 unit、更新管理脚本、重启服务、更新版本记录
 # 参数：$1 - release tag
 # 返回：无
 do_update() {
@@ -741,33 +743,78 @@ do_update() {
 
   log_info "更新到 $tag ..."
 
+  # unit 幂等同步：老机器也能拿到新增的内存限制等配置
+  create_systemd_unit
+
   # 更新管理脚本（codeg 和 codeg-init-tools）
   install_scripts
 
   # 重启服务（download_and_install 已停止旧服务）
   systemctl start codeg-server
 
-  # 更新版本记录
-  echo "$tag" > "$VERSION_FILE"
+  # 版本记录以二进制实际输出为准，避免手工替换后 .version 失真
+  record_version "$tag"
 
   log_info "已更新到 $tag"
+}
+
+# 把当前二进制的实际版本写入 VERSION_FILE（带 v 前缀，与 release tag 对齐）
+# 参数：$1 - 兜底 tag（二进制读不到版本时使用）
+# 返回：无。副作用：覆盖 VERSION_FILE
+record_version() {
+  local fallback="$1"
+  local actual
+  actual=$(get_binary_version)
+  if [ -n "$actual" ]; then
+    echo "v${actual#v}" > "$VERSION_FILE"
+  else
+    echo "$fallback" > "$VERSION_FILE"
+  fi
+}
+
+# 打印帮助信息
+# 参数：无
+# 返回：无
+print_help() {
+  cat << 'EOF'
+用法：local-server-linux-install.sh [选项]
+
+选项：
+  --force               跳过版本比对，强制重新安装
+  --version <tag>       安装指定 release，例如 --version v0.54.0（可用于回滚）
+  -h, --help            显示本帮助
+
+环境变量（免交互指定代理）：
+  CODEG_PROXY_MODE=direct                  直连 GitHub
+  CODEG_PROXY_MODE=gh                      使用内置 GH 反向代理列表
+  CODEG_PROXY=https://ghproxy.net/          使用指定 GH 反向代理前缀
+  CODEG_FORWARD_PROXY=socks5h://host:port   使用 HTTP/SOCKS 转发代理
+EOF
 }
 
 # ===== 主函数 =====
 
 # 脚本主入口：检测环境 -> 安装依赖 -> 检查版本 -> 下载安装 -> 配置
-# 参数：$@ - 命令行参数（支持 --force 跳过版本检查）
+# 参数：$@ - 命令行参数（--force / --version <tag> / --help）
 # 返回：无
 main() {
   check_root
 
   # 解析参数
-  local force=0
-  for arg in "$@"; do
-    case "$arg" in
+  local force=0 target_tag=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
       --force) force=1 ;;
-      *) log_error "未知参数：$arg" ;;
+      --version)
+        shift
+        [ $# -gt 0 ] || log_error "--version 需要版本号，例如 --version v0.54.0"
+        target_tag="$1"
+        ;;
+      --version=*) target_tag="${1#*=}" ;;
+      -h|--help) print_help; exit 0 ;;
+      *) log_error "未知参数：$1（使用 --help 查看用法）" ;;
     esac
+    shift
   done
 
   # 检测架构
@@ -781,20 +828,24 @@ main() {
   # 安装系统依赖
   install_system_deps
 
-  # 获取版本
+  # 获取版本：显式指定优先，否则查上游 latest
   local local_version remote_version
   local_version=$(get_local_version)
-  remote_version=$(get_remote_version)
-
-  if [ -z "$remote_version" ]; then
-    log_error "未找到上游 release，请确认 xintaofei/codeg 已有已发布的版本"
+  if [ -n "$target_tag" ]; then
+    remote_version="$target_tag"
+    log_info "指定安装版本：$remote_version"
+  else
+    remote_version=$(get_remote_version)
+    if [ -z "$remote_version" ]; then
+      log_error "未找到上游 release，请确认 $BIN_REPO 已有已发布的版本"
+    fi
   fi
 
   log_info "本地版本：${local_version:-未安装}"
   log_info "远程版本：$remote_version"
 
-  # 版本比较
-  if [ "$force" -eq 0 ] && [ "$local_version" = "$remote_version" ]; then
+  # 版本比较（指定版本时不跳过，便于同版本重装或降级）
+  if [ "$force" -eq 0 ] && [ -z "$target_tag" ] && [ "$local_version" = "$remote_version" ]; then
     log_info "已是最新版，无需更新（使用 --force 可强制重新安装）"
     exit 0
   fi
@@ -811,9 +862,9 @@ main() {
 
   # 验证
   if "$INSTALL_DIR/codeg-server" --version >/dev/null 2>&1; then
-    log_info "验证通过：codeg-server 可执行"
+    log_info "验证通过：codeg-server $("$INSTALL_DIR/codeg-server" --version 2>/dev/null)"
   else
-    log_error "验证失败：codeg-server 无法执行"
+    log_error "验证失败：codeg-server 无法执行（旧版本保留在 $INSTALL_DIR/codeg-server.prev）"
   fi
 }
 
