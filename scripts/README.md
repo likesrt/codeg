@@ -95,6 +95,8 @@ codeg-init-tools --all --upgrade                       # 已安装的也重装�
 ```
 
 可选工具标识：`python,node,bun,rust,go,java,php,uv,browsers`，`all` 表示除 `browsers` 外的全部。
+指定了 `--tools` 但没写 `--mirror` 时默认用国内镜像，与交互模式的默认项一致；
+需要官方源显式加 `--mirror official`。
 
 需要人工干预或首次安装时，脚本会给出提示并退出，不会静默失败。
 
@@ -121,6 +123,12 @@ Java 和 PHP 不锁版本：Java 优先用 apt 的 `temurin-17-jdk`，失败再�
 PHP 直接 `apt-get install php-cli` 及常用扩展。实际安装版本会写进
 `/opt/codeg/tools/.toolchains.ready`。
 
+`nvm` 自身只在首次安装时按 `CODEG_NVM_VERSION` 下载，升级脚本里的常量不会自动
+替换已安装的 `nvm.sh`；需要换 nvm 版本时手工重装 `nvm`。
+
+`pnpm` 用 `corepack enable` 生成 shim，项目里写了 `packageManager` 字段时以项目
+声明为准（例如本仓库固定 pnpm 11.9.0），只有在没有声明的目录才会用到全局安装的版本。
+
 ### 更新工具链版本
 
 1. 改 `local-server-linux-init-tools.sh` 顶部的版本常量。
@@ -133,15 +141,18 @@ codeg init --tools node --upgrade
 codeg init --tools go,rust --upgrade
 ```
 
-`--upgrade` 会先删掉对应安装目录再装新版本，缓存和全局包不受影响；
-升级 Python 会连带清掉该解释器里的 pip 包，需要补一句
-`codeg init --tools browsers` 重装 Playwright。
+`--upgrade` 会重装到脚本内版本；Python 会先清掉旧解释器目录，缓存和全局包不受影响，
+但该解释器里的 pip 包需要补一句 `codeg init --tools browsers` 重装 Playwright。
 
 PHP / Java 走系统包管理，用 apt 升级：
 
 ```bash
 apt-get update && apt-get install --only-upgrade php-cli php-curl php-mbstring
 ```
+
+Node 下载失败时脚本会提示换源重试：非交互模式默认用国内镜像（`npmmirror`），
+要换成官方源加 `--mirror official`；反过来在国内直连官方源超时就加 `--mirror cn`。
+下载失败不会删除已安装的旧版本，`node -v` 仍然是升级前的版本。
 
 ### 环境变量
 

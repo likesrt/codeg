@@ -48,6 +48,10 @@ UPGRADE=0
 # 可安装工具全集（顺序即安装顺序，browsers 依赖 python）
 ALL_TOOLS="uv python node bun rust go java php"
 
+# 统一临时目录：nvm 在下载失败后会引用未赋值的 TMPDIR，
+# 配合 set -u 会直接中断脚本，这里先给一个默认值
+export TMPDIR="${TMPDIR:-/tmp}"
+
 # ===== 辅助函数 =====
 
 # 打印信息日志
@@ -423,7 +427,10 @@ install_nvm_node() {
     log_info "nvm + Node.js 已安装，跳过"
     # 仍需 source nvm，后续步骤可能依赖 nvm 环境
     export NVM_DIR="$TOOLS_ROOT/nvm"
+    # nvm.sh 未适配 set -u，source 期间临时关闭 nounset
+    set +u
     . "$TOOLS_ROOT/nvm/nvm.sh"
+    set -u
     INSTALLED_TOOLS="$INSTALLED_TOOLS node"
     return
   fi
@@ -438,11 +445,6 @@ install_nvm_node() {
   # 必须先 export NVM_DIR，install.sh 才能识别
   export NVM_DIR="$nvm_dir"
   mkdir -p "$nvm_dir"
-
-  # --upgrade：删掉目标 Node 版本目录，让 nvm 重新下载安装
-  if [ "$UPGRADE" = "1" ]; then
-    rm -rf "$nvm_dir/versions/node/v$CODEG_NODE_VERSION"
-  fi
 
   # 国内让 nvm 从 npmmirror 下载 Node
   [ "$MIRROR" = "cn" ] && export NVM_NODEJS_ORG_MIRROR="https://npmmirror.com/mirrors/node"
@@ -468,13 +470,27 @@ install_nvm_node() {
     rm -f "$tmp_nvm"
   fi
 
+  # nvm.sh 里有未加默认值的变量引用（例如下载失败后的 TMPDIR），
+  # 在 set -u 下会中断脚本，因此 source 和 nvm 调用期间关闭 nounset。
+  # 不预先删除目标版本目录：下载失败时旧版本仍可继续使用。
+  set +u
   . "$nvm_dir/nvm.sh"
-  nvm install "$CODEG_NODE_VERSION"
+  if ! nvm install "$CODEG_NODE_VERSION"; then
+    set -u
+    log_warn "Node.js $CODEG_NODE_VERSION 下载或安装失败"
+    if [ "$MIRROR" = "cn" ]; then
+      log_warn "已使用国内镜像仍失败，可换官方源重试：codeg init --tools node --mirror official"
+    else
+      log_warn "国内网络请改用镜像重试：codeg init --tools node --mirror cn --upgrade"
+    fi
+    return 1
+  fi
   nvm alias default "$CODEG_NODE_VERSION"
   nvm use --silent default
 
   # 创建 current 软链接指向当前 Node 版本目录
   ln -sfn "$NVM_DIR/versions/node/$(nvm current)" "$nvm_dir/current"
+  set -u
 
   # npm 包管理器
   if [ "$MIRROR" = "cn" ]; then
@@ -772,6 +788,25 @@ has_tool() {
   echo "$INSTALLED_TOOLS" | grep -qw "$1"
 }
 
+# 按磁盘实际安装情况探测工具列表
+# 参数：无
+# 返回：echo 输出空格分隔的工具标识
+# 说明：只装单个工具时，如果按本次运行的选择重建 PATH，
+#       会把其它已装工具的路径从 .env 里抹掉，因此以磁盘为准
+detect_installed_tools() {
+  local out=""
+  [ -x "$TOOLS_ROOT/uv/bin/uv" ] && out="$out uv"
+  [ -x "$TOOLS_ROOT/python/bin/python" ] && out="$out python"
+  [ -x "$TOOLS_ROOT/nvm/current/bin/node" ] && out="$out node"
+  [ -x "$TOOLS_ROOT/bun/bin/bun" ] && out="$out bun"
+  [ -x "$TOOLS_ROOT/cargo/bin/rustc" ] && out="$out rust"
+  [ -x "$TOOLS_ROOT/go/bin/go" ] && out="$out go"
+  [ -x "$TOOLS_ROOT/java/bin/java" ] && out="$out java"
+  [ -x "$TOOLS_ROOT/php/bin/php" ] && out="$out php"
+  [ -d "$TOOLS_ROOT/browsers" ] && out="$out browsers"
+  echo "${out# }"
+}
+
 # 获取已安装工具对应的 bin 目录列表，用于构建 PATH
 # 参数：无
 # 返回：echo 输出 PATH 增量部分（不含系统 PATH）
@@ -900,7 +935,9 @@ main() {
   # 未指定的维度才进入交互；指定了工具列表即按非交互执行
   if [ -z "$MIRROR" ]; then
     if [ -n "$SELECTED_TOOLS" ]; then
-      MIRROR="official"
+      # 与交互模式默认项一致：非交互场景默认走国内镜像，
+      # 需要官方源时显式指定 --mirror official
+      MIRROR="cn"
     else
       ask_mirror_preference
     fi
@@ -932,6 +969,10 @@ main() {
   if [ -x "$TOOLS_ROOT/python/bin/python" ] || ls "$TOOLS_ROOT"/python/cpython-*/bin/python3.* >/dev/null 2>&1; then
     refresh_python_symlinks
   fi
+
+  # 以磁盘实际安装情况重建工具列表：只装单个工具时，
+  # 不能把其它已装工具的 PATH 从 .env 里去掉
+  INSTALLED_TOOLS="$(detect_installed_tools)"
 
   # 更新环境变量配置
   rebuild_env_paths
