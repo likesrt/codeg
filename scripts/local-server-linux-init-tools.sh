@@ -2,24 +2,35 @@
 set -euo pipefail
 
 # ============================================================
-# Codeg Server 工具链交互式安装脚本
+# Codeg Server 工具链安装脚本
 # 功能：在 /opt/codeg/tools/ 下安装开发工具链
-# 用法：codeg-init-tools 或 codeg init
+# 用法：codeg-init-tools [选项]
+#       codeg init [选项]                                   （菜单入口，参数透传）
+# 选项：
+#   --mirror <cn|official>   镜像源偏好，省略且无其它参数时交互询问
+#   --tools <列表|all>       要安装的工具，逗号分隔：python,node,bun,rust,go,java,php,uv,browsers
+#   --all                    等价于 --tools all
+#   --upgrade                已安装的工具也重新安装到当前版本
+#   --help                   显示帮助
+# 示例：
+#   codeg-init-tools --mirror cn --tools python,node
+#   codeg-init-tools --all --mirror cn --upgrade
 # ============================================================
 
-# ===== 版本号（可按需修改）=====
-CODEG_PYTHON_VERSION=3.12.8
-CODEG_NODE_VERSION=24.6.0
-CODEG_PNPM_VERSION=10.18.0
+# ===== 版本号（升级前请确认官方已发布该版本）=====
+CODEG_PYTHON_VERSION=3.12.16
+CODEG_NODE_VERSION=24.24.0
+CODEG_PNPM_VERSION=12.29.0
 CODEG_YARN_VERSION=1.22.22
-CODEG_NVM_VERSION=v0.40.3
-CODEG_GO_VERSION=1.25.12
-CODEG_BUN_VERSION=1.3.14
-CODEG_UV_VERSION=0.7.12
-CODEG_JAVA_VERSION=17.0.13-tem
-CODEG_PHP_VERSION=8.5.8
-CODEG_COMPOSER_VERSION=2.8.5
-CODEG_PLAYWRIGHT_VERSION=1.52.0
+CODEG_NVM_VERSION=v0.42.0
+CODEG_GO_VERSION=1.27.5
+CODEG_BUN_VERSION=1.4.5
+CODEG_UV_VERSION=0.13.15
+# Temurin 17 的 release 名，形如 17.0.21.1+2
+CODEG_JAVA_VERSION=17.0.21.1+2
+# PHP 走 apt 安装，版本由发行版仓库决定（Debian 13 为 8.4），安装后记录真实版本
+CODEG_COMPOSER_VERSION=2.11.4
+CODEG_PLAYWRIGHT_VERSION=1.66.0
 
 # ===== 路径常量 =====
 TOOLS_ROOT=/opt/codeg/tools
@@ -28,9 +39,14 @@ PROFILE_D_FILE=/etc/profile.d/codeg-tools.sh
 READY_FILE="$TOOLS_ROOT/.toolchains.ready"
 
 # ===== 运行时变量 =====
-MIRROR="official"
+# 空表示未通过命令行指定，进入交互询问
+MIRROR=""
 SELECTED_TOOLS=""
 INSTALLED_TOOLS=""
+# 1 表示已安装的工具也重装到当前版本
+UPGRADE=0
+# 可安装工具全集（顺序即安装顺序，browsers 依赖 python）
+ALL_TOOLS="uv python node bun rust go java php"
 
 # ===== 辅助函数 =====
 
@@ -41,11 +57,11 @@ log_info() {
   echo -e "\033[32m[INFO]\033[0m $1"
 }
 
-# 打印警告日志
+# 打印警告日志（写 stderr，避免被 $(...) 命令替换误捕获）
 # 参数：$1 - 警告内容
 # 返回：无
 log_warn() {
-  echo -e "\033[33m[WARN]\033[0m $1"
+  echo -e "\033[33m[WARN]\033[0m $1" >&2
 }
 
 # 打印错误日志并退出
@@ -91,6 +107,90 @@ dl() {
   curl --noproxy '*' --http1.1 "$@" 2>/dev/null
 }
 
+# 打印用法
+# 参数：无
+# 返回：无
+print_usage() {
+  cat << 'EOF'
+用法：codeg-init-tools [选项]
+
+选项：
+  --mirror <cn|official>   镜像源偏好；不带任何参数时交互询问
+  --tools <列表>           逗号分隔，可选：
+                           python,node,bun,rust,go,java,php,uv,browsers
+                           写 all 表示除浏览器外的全部工具
+  --all                    等价于 --tools all
+  --upgrade                已安装的工具也重新安装到脚本内的版本
+  -h, --help               显示本帮助
+
+示例：
+  codeg-init-tools --mirror cn --tools python,node
+  codeg-init-tools --all --mirror cn --upgrade
+EOF
+}
+
+# 规范化工具列表：逗号/空格分隔统一为空格，all 展开为全集
+# 参数：$1 - 用户输入的工具列表
+# 返回：echo 输出空格分隔的工具标识；未知项只告警并忽略
+normalize_tools() {
+  local raw="${1//,/ }"
+  local out=""
+  local t
+  for t in $raw; do
+    case "$t" in
+      all) out="$out $ALL_TOOLS" ;;
+      uv|python|node|bun|rust|go|java|php|browsers) out="$out $t" ;;
+      *) log_warn "忽略未知工具：$t" ;;
+    esac
+  done
+  # 去掉前导空格，避免后续按空格切分时出现空项
+  echo "${out# }"
+}
+
+# 解析命令行参数，设置 MIRROR / SELECTED_TOOLS / UPGRADE
+# 参数：$@ - 命令行参数
+# 返回：无。--help 时打印用法后退出
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --mirror)
+        shift
+        [ $# -gt 0 ] || log_error "--mirror 需要 cn 或 official"
+        MIRROR="$1"
+        ;;
+      --mirror=*) MIRROR="${1#*=}" ;;
+      --tools)
+        shift
+        [ $# -gt 0 ] || log_error "--tools 需要工具列表"
+        SELECTED_TOOLS="$(normalize_tools "$1")"
+        [ -z "$SELECTED_TOOLS" ] && log_error "--tools 没有可识别的工具：$1"
+        ;;
+      --tools=*)
+        SELECTED_TOOLS="$(normalize_tools "${1#*=}")"
+        [ -z "$SELECTED_TOOLS" ] && log_error "--tools 没有可识别的工具：${1#*=}"
+        ;;
+      --all) SELECTED_TOOLS="$ALL_TOOLS" ;;
+      --upgrade) UPGRADE=1 ;;
+      -h|--help) print_usage; exit 0 ;;
+      *) log_error "未知参数：$1（使用 --help 查看用法）" ;;
+    esac
+    shift
+  done
+
+  case "$MIRROR" in
+    ""|cn|official) ;;
+    *) log_error "--mirror 只接受 cn 或 official，收到：$MIRROR" ;;
+  esac
+}
+
+# 判断某个工具能否跳过安装
+# 参数：$1 - 用于判定已安装的路径
+# 返回：0 可跳过；1 需要安装（--upgrade 时一律返回 1）
+skip_installed() {
+  [ "$UPGRADE" = "1" ] && return 1
+  [ -e "$1" ]
+}
+
 # 询问全局镜像源偏好，设置 MIRROR 变量
 # 参数：无
 # 返回：无。副作用：设置 MIRROR 为 cn 或 official
@@ -120,17 +220,18 @@ ask_tool_selection() {
   echo "  5) Go $CODEG_GO_VERSION"
   echo "  6) uv $CODEG_UV_VERSION"
   echo "  7) Java OpenJDK 17（apt 安装）"
-  echo "  8) PHP $CODEG_PHP_VERSION（含 composer）"
+  echo "  8) PHP（apt 安装，含 composer）"
   echo "  9) 浏览器自动化（playwright + camoufox）"
   echo "  a) 全部安装（不含浏览器）"
   echo "  b) 全部安装（含浏览器）"
   echo "  0) 取消"
   read -r -p "请选择: " choices
 
+  local c
   case "$choices" in
     0) log_info "已取消"; exit 0 ;;
-    a) SELECTED_TOOLS="uv python node bun rust go java php" ;;
-    b) SELECTED_TOOLS="uv python node bun rust go java php browsers" ;;
+    a) SELECTED_TOOLS="$ALL_TOOLS" ;;
+    b) SELECTED_TOOLS="$ALL_TOOLS browsers" ;;
     *)
       SELECTED_TOOLS=""
       for c in $choices; do
@@ -197,13 +298,15 @@ github_download() {
 # 参数：无
 # 返回：无。副作用：安装 uv/uvx 并追加到 INSTALLED_TOOLS
 install_uv() {
-  if [ -x "$TOOLS_ROOT/uv/bin/uv" ]; then
+  if skip_installed "$TOOLS_ROOT/uv/bin/uv" && [ -x "$TOOLS_ROOT/uv/bin/uv" ]; then
     log_info "uv 已安装，跳过"
     INSTALLED_TOOLS="$INSTALLED_TOOLS uv"
     return
   fi
   log_info "安装 uv $CODEG_UV_VERSION ..."
   local uv_root="$TOOLS_ROOT/uv"
+  # --upgrade：先清掉旧解压目录，避免新旧文件混在一起
+  [ "$UPGRADE" = "1" ] && rm -rf "$uv_root/bin" "$uv_root"/uv-*-unknown-linux-gnu
   mkdir -p "$uv_root/bin" "$uv_root/cache"
 
   local arch uv_arch
@@ -266,7 +369,7 @@ refresh_python_symlinks() {
 # 参数：无
 # 返回：无
 install_pyenv_python() {
-  if [ -x "$TOOLS_ROOT/python/bin/python" ]; then
+  if skip_installed "$TOOLS_ROOT/python/bin/python" && [ -x "$TOOLS_ROOT/python/bin/python" ]; then
     log_info "Python 已安装，跳过"
     refresh_python_symlinks
     INSTALLED_TOOLS="$INSTALLED_TOOLS python"
@@ -283,6 +386,8 @@ install_pyenv_python() {
   fi
 
   local python_root="$TOOLS_ROOT/python"
+  # --upgrade：删除旧解释器目录，避免多个 cpython-* 并存时软链接指向旧版本
+  [ "$UPGRADE" = "1" ] && rm -rf "$python_root"/cpython-* "$python_root/bin"
   mkdir -p "$python_root"
 
   # 用 uv 下载并安装预编译 Python
@@ -296,7 +401,6 @@ install_pyenv_python() {
     python_path=$(ls "$python_root"/cpython-"$CODEG_PYTHON_VERSION"-linux-*gnu/bin/python3.* 2>/dev/null | head -1)
     [ -z "$python_path" ] && { log_warn "未找到 Python 安装目录"; return 1; }
   fi
-  python_dir=$(dirname "$python_path")
 
   refresh_python_symlinks
 
@@ -312,11 +416,12 @@ install_pyenv_python() {
 
 # 安装 nvm 和指定版本 Node.js，附带 pnpm 和 yarn
 # 参数：无
-# 返回：无。副作用：安�� nvm 到 $TOOLS_ROOT/nvm
+# 返回：无。副作用：安装 nvm 到 $TOOLS_ROOT/nvm
 install_nvm_node() {
-  if [ -x "$TOOLS_ROOT/nvm/current/bin/node" ] && [ -s "$TOOLS_ROOT/nvm/nvm.sh" ]; then
+  if skip_installed "$TOOLS_ROOT/nvm/current/bin/node" \
+    && [ -x "$TOOLS_ROOT/nvm/current/bin/node" ] && [ -s "$TOOLS_ROOT/nvm/nvm.sh" ]; then
     log_info "nvm + Node.js 已安装，跳过"
-    # 仍需 source nvm，后续工具（Bun）依赖 npm
+    # 仍需 source nvm，后续步骤可能依赖 nvm 环境
     export NVM_DIR="$TOOLS_ROOT/nvm"
     . "$TOOLS_ROOT/nvm/nvm.sh"
     INSTALLED_TOOLS="$INSTALLED_TOOLS node"
@@ -325,14 +430,19 @@ install_nvm_node() {
   log_info "安装 nvm + Node.js $CODEG_NODE_VERSION ..."
   local nvm_dir="$TOOLS_ROOT/nvm"
 
-  # 清理旧安装残留
-  if [ -d /root/.nvm ]; then
-    rm -rf /root/.nvm
+  # /root/.nvm 属于其它安装方式，不动它；本脚本始终显式使用 $nvm_dir
+  if [ -d /root/.nvm ] && [ ! -L /root/.nvm ]; then
+    log_warn "检测到 /root/.nvm（非本脚本管理），保持原样；本次安装使用 $nvm_dir"
   fi
 
   # 必须先 export NVM_DIR，install.sh 才能识别
   export NVM_DIR="$nvm_dir"
   mkdir -p "$nvm_dir"
+
+  # --upgrade：删掉目标 Node 版本目录，让 nvm 重新下载安装
+  if [ "$UPGRADE" = "1" ]; then
+    rm -rf "$nvm_dir/versions/node/v$CODEG_NODE_VERSION"
+  fi
 
   # 国内让 nvm 从 npmmirror 下载 Node
   [ "$MIRROR" = "cn" ] && export NVM_NODEJS_ORG_MIRROR="https://npmmirror.com/mirrors/node"
@@ -380,37 +490,37 @@ install_nvm_node() {
 # 安装 Bun JS 运行时到 $TOOLS_ROOT/bun
 # 参数：无
 # 返回：无。副作用：安装 Bun 并追加到 INSTALLED_TOOLS
+# 说明：统一走 GitHub Release 二进制下载（带代理回退），不再依赖 npm 或 NVM_DIR，
+#       因此单独安装 Bun 时不需要先装 Node
 install_bun() {
-  if [ -x "$TOOLS_ROOT/bun/bin/bun" ]; then
+  if skip_installed "$TOOLS_ROOT/bun/bin/bun" && [ -x "$TOOLS_ROOT/bun/bin/bun" ]; then
     log_info "Bun 已安装，跳过"
     INSTALLED_TOOLS="$INSTALLED_TOOLS bun"
     return
   fi
   log_info "安装 Bun $CODEG_BUN_VERSION ..."
   local bun_root="$TOOLS_ROOT/bun"
-  mkdir -p "$bun_root/bin"
+  local bun_arch
+  case "$(uname -m)" in
+    x86_64) bun_arch="x64" ;;
+    aarch64|arm64) bun_arch="aarch64" ;;
+    *) log_error "不支持的 Bun 架构：$(uname -m)" ;;
+  esac
 
-  if [ "$MIRROR" = "cn" ]; then
-    # 国内用 npm 安装（npmmirror，Node 已安装）
-    npm install -g "bun@$CODEG_BUN_VERSION"
-    ln -sf "$NVM_DIR/current/bin/bun" "$bun_root/bin/bun"
-  else
-    # 官方源从 GitHub 下载二进制
-    local bun_arch
-    case "$(uname -m)" in
-      x86_64) bun_arch="x64" ;;
-      aarch64|arm64) bun_arch="aarch64" ;;
-      *) log_error "不支持的 Bun 架构：$(uname -m)" ;;
-    esac
-    local github_url="https://github.com/oven-sh/bun/releases/download/bun-v$CODEG_BUN_VERSION/bun-linux-$bun_arch.zip"
-    if ! github_download "$github_url" /tmp/bun.zip; then
-      log_warn "Bun 下载失败，所有代理均不可用"; return 1
-    fi
-    unzip -o /tmp/bun.zip -d /tmp/bun-extract
-    cp "/tmp/bun-extract/bun-linux-$bun_arch/bun" "$bun_root/bin/"
-    chmod +x "$bun_root/bin/bun"
-    rm -rf /tmp/bun.zip /tmp/bun-extract
+  local github_url="https://github.com/oven-sh/bun/releases/download/bun-v$CODEG_BUN_VERSION/bun-linux-$bun_arch.zip"
+  local tmp_dir
+  tmp_dir=$(mktemp -d)
+  if ! github_download "$github_url" "$tmp_dir/bun.zip"; then
+    rm -rf "$tmp_dir"
+    log_warn "Bun 下载失败，所有代理均不可用"
+    return 1
   fi
+
+  mkdir -p "$bun_root/bin"
+  unzip -o "$tmp_dir/bun.zip" -d "$tmp_dir/extract" >/dev/null
+  cp "$tmp_dir/extract/bun-linux-$bun_arch/bun" "$bun_root/bin/"
+  chmod +x "$bun_root/bin/bun"
+  rm -rf "$tmp_dir"
 
   "$bun_root/bin/bun" --version >/dev/null
   INSTALLED_TOOLS="$INSTALLED_TOOLS bun"
@@ -421,7 +531,7 @@ install_bun() {
 # 参数：无
 # 返回：无。副作用：安装 rustup/cargo 到 $TOOLS_ROOT/cargo 和 $TOOLS_ROOT/rustup
 install_rust() {
-  if [ -x "$TOOLS_ROOT/cargo/bin/rustc" ]; then
+  if skip_installed "$TOOLS_ROOT/cargo/bin/rustc" && [ -x "$TOOLS_ROOT/cargo/bin/rustc" ]; then
     log_info "Rust 已安装，跳过"
     INSTALLED_TOOLS="$INSTALLED_TOOLS rust"
     return
@@ -437,7 +547,14 @@ install_rust() {
     # 国内镜像通过 rsproxy 加速
     export RUSTUP_DIST_SERVER="https://rsproxy.cn"
     export RUSTUP_UPDATE_ROOT="https://rsproxy.cn/rustup"
-  dl --proto '=https' --tlsv1.2 -sSf https://rsproxy.cn/rustup-init.sh | sh -s -- -y --profile default
+  fi
+
+  # --upgrade 且 rustup 已存在时只升级工具链，避免重复跑 rustup-init
+  if [ "$UPGRADE" = "1" ] && [ -x "$cargo_home/bin/rustup" ]; then
+    . "$cargo_home/env"
+    rustup update stable
+  elif [ "$MIRROR" = "cn" ]; then
+    dl --proto '=https' --tlsv1.2 -sSf https://rsproxy.cn/rustup-init.sh | sh -s -- -y --profile default
   else
     dl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile default
   fi
@@ -459,7 +576,7 @@ install_rust() {
 # 参数：无
 # 返回：无。副作用：下载并解压 Go tarball，设置 GOROOT/GOPATH
 install_go() {
-  if [ -x "$TOOLS_ROOT/go/bin/go" ]; then
+  if skip_installed "$TOOLS_ROOT/go/bin/go" && [ -x "$TOOLS_ROOT/go/bin/go" ]; then
     log_info "Go 已安装，跳过"
     INSTALLED_TOOLS="$INSTALLED_TOOLS go"
     return
@@ -497,7 +614,7 @@ install_go() {
 # 参数：无
 # 返回：成功返回 0，失败返回 1
 install_java() {
-  if [ -x "$TOOLS_ROOT/java/bin/java" ]; then
+  if skip_installed "$TOOLS_ROOT/java/bin/java" && [ -x "$TOOLS_ROOT/java/bin/java" ]; then
     log_info "Java 已安装，跳过"
     INSTALLED_TOOLS="$INSTALLED_TOOLS java"
     return 0
@@ -533,8 +650,9 @@ install_java() {
     aarch64|arm64) java_arch="aarch64" ;;
     *) log_warn "不支持的架构"; return 1 ;;
   esac
-  local jdk_file="OpenJDK17U-jdk_${java_arch}_linux_hotspot_17.0.13_8.tar.gz"
-  local jdk_url="https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.13+8/$jdk_file"
+  local jdk_file="OpenJDK17U-jdk_${java_arch}_linux_hotspot_${CODEG_JAVA_VERSION//+/_}.tar.gz"
+  # release tag 里的 + 需要编码成 %2B，否则会被当成路径分隔
+  local jdk_url="https://github.com/adoptium/temurin17-binaries/releases/download/jdk-${CODEG_JAVA_VERSION//+/%2B}/$jdk_file"
   local tmp_dir
   tmp_dir=$(mktemp -d)
   if github_download "$jdk_url" "$tmp_dir/$jdk_file"; then
@@ -577,15 +695,14 @@ setup_java_links() {
 # 参数：无
 # 返回：成功返回 0，失败返回 1
 install_php() {
-  if [ -x "$TOOLS_ROOT/php/bin/php" ]; then
+  if skip_installed "$TOOLS_ROOT/php/bin/php" && [ -x "$TOOLS_ROOT/php/bin/php" ]; then
     log_info "PHP 已安装，跳过"
     INSTALLED_TOOLS="$INSTALLED_TOOLS php"
     return
   fi
   log_info "安装 PHP（apt）..."
 
-  # 直接用 apt 安装 PHP 及常用扩展，不再从源码编译
-  # Debian 13 默认版本较低但可靠，如需 8.5 请手动编译
+  # 走发行版仓库，版本由系统决定（Debian 13 为 PHP 8.4），不做版本锁定
   apt-get install -y --no-install-recommends \
     php-cli php-curl php-mbstring php-xml php-zip php-sqlite3 php-mysql \
     php-gd php-intl php-soap php-bcmath php-opcache php-sockets \
@@ -611,7 +728,8 @@ install_php() {
 # 参数：无
 # 返回：无。副作用：通过 pip 装 playwright/camoufox，通过 playwright CLI 装 chromium
 install_browsers() {
-  if "$TOOLS_ROOT/python/bin/python" -c "import playwright; import camoufox" 2>/dev/null; then
+  if skip_installed "$TOOLS_ROOT/python/bin/python" \
+    && "$TOOLS_ROOT/python/bin/python" -c "import playwright; import camoufox" 2>/dev/null; then
     log_info "浏览器自动化已安装，跳过"
     INSTALLED_TOOLS="$INSTALLED_TOOLS browsers"
     return
@@ -619,8 +737,10 @@ install_browsers() {
   log_info "安装浏览器自动化工具 ..."
 
   local python_bin="$TOOLS_ROOT/python/bin/python"
+  # 单独安装 browsers 时自动补装 Python，避免非交互模式直接失败
   if [ ! -x "$python_bin" ]; then
-    log_warn "浏览器自动化需要先安装 Python（选项 1）"; return 1
+    log_info "Python 未安装，先安装 Python ..."
+    install_pyenv_python || { log_warn "Python 安装失败，无法继续安装浏览器"; return 1; }
   fi
 
   local browsers_dir="$TOOLS_ROOT/browsers"
@@ -628,15 +748,16 @@ install_browsers() {
 
   # 设置统一浏览器缓存路径，Python 和 Node.js 的 Playwright 共享
   export PLAYWRIGHT_BROWSERS_PATH="$browsers_dir"
-  export BROWSER_BIN="$browsers_dir"
 
-  # uv pip 安装，加 --break-system-packages 绕过 uv 管理的 Python 限制
-  "$python_bin" -m pip install --break-system-packages "playwright==$CODEG_PLAYWRIGHT_VERSION" camoufox
+  # --upgrade 时允许 pip 升级到脚本内锁定的版本
+  local pip_upgrade=""
+  [ "$UPGRADE" = "1" ] && pip_upgrade="--upgrade"
+
+  # uv 管理的 Python 需要 --break-system-packages 才能写入 site-packages
+  "$python_bin" -m pip install --break-system-packages $pip_upgrade \
+    "playwright==$CODEG_PLAYWRIGHT_VERSION" camoufox
   "$python_bin" -m playwright install chromium
   "$python_bin" -m camoufox fetch --browser-dir "$browsers_dir"
-
-  # 写入 PLAYWRIGHT_BROWSERS_PATH 到 .env 常量区（供后续 rebuild_env_paths 使用）
-  BROWSER_PATH_SET=1
 
   INSTALLED_TOOLS="$INSTALLED_TOOLS browsers"
   log_info "浏览器自动化工具安装完成"
@@ -740,12 +861,14 @@ update_profile_d() {
 # 写工具链就绪标记文件，记录已安装工具和版本
 # 参数：无
 # 返回：无。副作用：创建 READY_FILE
+# 说明：锁版本的工具有固定常量；PHP/Java 走 apt，记录实际安装到的版本
 write_ready_file() {
-  cat > "$READY_FILE" << 'REEOF'
-installed=INSTALLED_TOOLS_PLACEHOLDER
-REEOF
-  sed -i "s/INSTALLED_TOOLS_PLACEHOLDER/$INSTALLED_TOOLS/" "$READY_FILE"
+  local php_ver java_ver
+  php_ver=$("$TOOLS_ROOT/php/bin/php" -r 'echo PHP_VERSION;' 2>/dev/null || true)
+  java_ver=$("$TOOLS_ROOT/java/bin/java" -version 2>&1 | sed -n 's/.*version "\([^"]*\)".*/\1/p' | head -1 || true)
+
   {
+    echo "installed=$INSTALLED_TOOLS"
     echo "python=$CODEG_PYTHON_VERSION"
     echo "node=$CODEG_NODE_VERSION"
     echo "pnpm=$CODEG_PNPM_VERSION"
@@ -754,25 +877,39 @@ REEOF
     echo "go=$CODEG_GO_VERSION"
     echo "bun=$CODEG_BUN_VERSION"
     echo "uv=$CODEG_UV_VERSION"
-    echo "java=$CODEG_JAVA_VERSION"
-    echo "php=$CODEG_PHP_VERSION"
+    echo "java=${java_ver:-未知}"
+    echo "php=${php_ver:-未安装}"
     echo "composer=$CODEG_COMPOSER_VERSION"
     echo "playwright=$CODEG_PLAYWRIGHT_VERSION"
     echo "mirror=$MIRROR"
     echo "updated_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  } >> "$READY_FILE"
+  } > "$READY_FILE"
+
   log_info "工具链就绪标记写入 $READY_FILE"
 }
 
 # ===== 主函数 =====
 
-# 脚本主入口：检测环境 -> 询问用户 -> 安装工具 -> 更新环境变量
-# 参数：$@ - 透传参数（当前未使用）
+# 脚本主入口：解析参数 -> 询问用户（未指定时）-> 安装工具 -> 更新环境变量
+# 参数：$@ - 命令行参数（--mirror / --tools / --all / --upgrade / --help）
 # 返回：无
 main() {
   check_root
-  ask_mirror_preference
-  ask_tool_selection
+  parse_args "$@"
+
+  # 未指定的维度才进入交互；指定了工具列表即按非交互执行
+  if [ -z "$MIRROR" ]; then
+    if [ -n "$SELECTED_TOOLS" ]; then
+      MIRROR="official"
+    else
+      ask_mirror_preference
+    fi
+  fi
+  if [ -z "$SELECTED_TOOLS" ]; then
+    ask_tool_selection
+  fi
+  log_info "镜像源：$MIRROR"
+  log_info "已选择：$SELECTED_TOOLS"
 
   mkdir -p "$TOOLS_ROOT"
 
@@ -792,7 +929,9 @@ main() {
   done
 
   # 刷新 Python 脚本链接（浏览器安装后可能新增 playwright/camoufox）
-  refresh_python_symlinks
+  if [ -x "$TOOLS_ROOT/python/bin/python" ] || ls "$TOOLS_ROOT"/python/cpython-*/bin/python3.* >/dev/null 2>&1; then
+    refresh_python_symlinks
+  fi
 
   # 更新环境变量配置
   rebuild_env_paths
